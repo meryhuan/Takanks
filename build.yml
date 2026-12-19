@@ -1,0 +1,363 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Build
+        run: |
+          mkdir www
+          cp index.html www/
+          npm init -y
+          npm i @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          npx cap init "Tanks" com.juan.tanks --web-dir www
+          npx cap add android
+          D=android/app/src/main/java/com/juan/tanks
+          cat > $D/NearbyPlugin.java <<'EOF'
+          package com.juan.tanks;
+
+          import android.content.Context;
+          import android.net.nsd.NsdManager;
+          import android.net.nsd.NsdServiceInfo;
+          import android.os.Build;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.*;
+          import java.net.*;
+          import java.nio.charset.StandardCharsets;
+          import java.util.*;
+          import java.util.concurrent.*;
+          import org.json.JSONObject;
+
+          @CapacitorPlugin(name = "Nearby")
+          public class NearbyPlugin extends Plugin {
+            static final String TYPE = "_tanks._tcp.";
+            ServerSocket server;
+            NsdManager.RegistrationListener regL;
+            NsdManager.DiscoveryListener discL;
+            String pw = "";
+            volatile boolean hosting = false;
+            int cnt = 0;
+            final Map<String, Conn> conns = new ConcurrentHashMap<>();
+            final Map<String, String> byName = new ConcurrentHashMap<>();
+            final Deque<NsdServiceInfo> q = new ArrayDeque<>();
+            boolean resolving = false;
+
+            NsdManager nsd() { return (NsdManager) getContext().getSystemService(Context.NSD_SERVICE); }
+            String nz(String s) { return s == null ? "" : s; }
+
+            void ev(String name, String id) {
+              JSObject o = new JSObject();
+              o.put("id", id);
+              notifyListeners(name, o);
+            }
+
+            class Conn {
+              String id;
+              Socket s;
+              OutputStream o;
+              ExecutorService ex = Executors.newSingleThreadExecutor();
+              Conn(String id, Socket s) throws IOException {
+                this.id = id;
+                this.s = s;
+                s.setTcpNoDelay(true);
+                o = s.getOutputStream();
+              }
+              void send(byte[] b) {
+                try {
+                  ex.execute(() -> {
+                    try {
+                      synchronized (o) { o.write(b); o.write('\n'); o.flush(); }
+                    } catch (Exception e) { close(); }
+                  });
+                } catch (Exception e) {}
+              }
+              void close() {
+                try { s.close(); } catch (Exception e) {}
+                ex.shutdownNow();
+                if (conns.remove(id) != null) ev("disconnected", id);
+              }
+            }
+
+            void read(Conn c, BufferedReader r) {
+              new Thread(() -> {
+                try {
+                  String l;
+                  while ((l = r.readLine()) != null) {
+                    JSObject o = new JSObject();
+                    o.put("id", c.id);
+                    o.put("data", l);
+                    notifyListeners("message", o);
+                  }
+                } catch (Exception e) {}
+                c.close();
+              }).start();
+            }
+
+            void handshake(Socket s) {
+              new Thread(() -> {
+                try {
+                  s.setSoTimeout(5000);
+                  BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+                  String l = r.readLine();
+                  String got = "";
+                  try { got = new JSONObject(l).optString("p", ""); } catch (Exception e) {}
+                  OutputStream o = s.getOutputStream();
+                  if ((!pw.isEmpty() && !pw.equals(got)) || conns.size() >= 3) {
+                    o.write("NO\n".getBytes(StandardCharsets.UTF_8));
+                    o.flush();
+                    s.close();
+                    return;
+                  }
+                  o.write("OK\n".getBytes(StandardCharsets.UTF_8));
+                  o.flush();
+                  s.setSoTimeout(0);
+                  Conn c = new Conn("c" + (++cnt), s);
+                  conns.put(c.id, c);
+                  ev("connected", c.id);
+                  read(c, r);
+                } catch (Exception e) {
+                  try { s.close(); } catch (Exception x) {}
+                }
+              }).start();
+            }
+
+            String myIp() {
+              try {
+                for (NetworkInterface n : Collections.list(NetworkInterface.getNetworkInterfaces()))
+                  for (InetAddress a : Collections.list(n.getInetAddresses()))
+                    if (a instanceof Inet4Address && !a.isLoopbackAddress() && a.isSiteLocalAddress()) return a.getHostAddress();
+              } catch (Exception e) {}
+              return "";
+            }
+
+            @PluginMethod public void startHost(PluginCall call) {
+              try {
+                stopAll0();
+                pw = nz(call.getString("password", ""));
+                String name = nz(call.getString("name", "Lobby"));
+                server = new ServerSocket(0);
+                final ServerSocket srv = server;
+                int port = srv.getLocalPort();
+                hosting = true;
+                new Thread(() -> {
+                  while (hosting && !srv.isClosed()) {
+                    try { handshake(srv.accept()); } catch (Exception e) { break; }
+                  }
+                }).start();
+                try {
+                  NsdServiceInfo si = new NsdServiceInfo();
+                  si.setServiceName(name);
+                  si.setServiceType(TYPE);
+                  si.setPort(port);
+                  si.setAttribute("w", pw.isEmpty() ? "0" : "1");
+                  regL = new NsdManager.RegistrationListener() {
+                    @Override public void onRegistrationFailed(NsdServiceInfo i, int e) {}
+                    @Override public void onUnregistrationFailed(NsdServiceInfo i, int e) {}
+                    @Override public void onServiceRegistered(NsdServiceInfo i) {}
+                    @Override public void onServiceUnregistered(NsdServiceInfo i) {}
+                  };
+                  nsd().registerService(si, NsdManager.PROTOCOL_DNS_SD, regL);
+                } catch (Exception e) { regL = null; }
+                JSObject r = new JSObject();
+                r.put("ip", myIp());
+                r.put("port", port);
+                call.resolve(r);
+              } catch (Exception e) {
+                call.reject(String.valueOf(e));
+              }
+            }
+
+            @PluginMethod public void stopAdvertising(PluginCall call) {
+              hosting = false;
+              try { if (server != null) server.close(); } catch (Exception e) {}
+              try { if (regL != null) nsd().unregisterService(regL); } catch (Exception e) {}
+              regL = null;
+              call.resolve();
+            }
+
+            void stopDisc() {
+              try { if (discL != null) nsd().stopServiceDiscovery(discL); } catch (Exception e) {}
+              discL = null;
+              synchronized (q) { q.clear(); resolving = false; }
+            }
+
+            void stopAll0() {
+              hosting = false;
+              try { if (server != null) server.close(); } catch (Exception e) {}
+              server = null;
+              for (Conn c : new ArrayList<>(conns.values())) c.close();
+              conns.clear();
+              try { if (regL != null) nsd().unregisterService(regL); } catch (Exception e) {}
+              regL = null;
+              stopDisc();
+            }
+
+            String pick(NsdServiceInfo r) {
+              try {
+                if (Build.VERSION.SDK_INT >= 34) {
+                  for (InetAddress a : r.getHostAddresses()) if (a instanceof Inet4Address) return a.getHostAddress();
+                  return null;
+                }
+                InetAddress h = r.getHost();
+                return h instanceof Inet4Address ? h.getHostAddress() : null;
+              } catch (Exception e) { return null; }
+            }
+
+            void next() {
+              NsdServiceInfo si;
+              synchronized (q) {
+                if (resolving || q.isEmpty()) return;
+                si = q.poll();
+                resolving = true;
+              }
+              try {
+                nsd().resolveService(si, new NsdManager.ResolveListener() {
+                  @Override public void onResolveFailed(NsdServiceInfo s, int e) {
+                    synchronized (q) { resolving = false; }
+                    next();
+                  }
+                  @Override public void onServiceResolved(NsdServiceInfo r) {
+                    String ip = pick(r);
+                    if (ip != null) {
+                      String w = "0";
+                      try {
+                        byte[] b = r.getAttributes().get("w");
+                        if (b != null) w = new String(b, StandardCharsets.UTF_8);
+                      } catch (Exception e) {}
+                      String id = ip + ":" + r.getPort();
+                      byName.put(r.getServiceName(), id);
+                      JSObject o = new JSObject();
+                      o.put("id", id);
+                      o.put("info", "{\"n\":" + JSONObject.quote(r.getServiceName()) + ",\"w\":" + ("1".equals(w) ? 1 : 0) + "}");
+                      notifyListeners("found", o);
+                    }
+                    synchronized (q) { resolving = false; }
+                    next();
+                  }
+                });
+              } catch (Exception e) {
+                synchronized (q) { resolving = false; }
+              }
+            }
+
+            @PluginMethod public void startDiscovery(PluginCall call) {
+              stopDisc();
+              discL = new NsdManager.DiscoveryListener() {
+                @Override public void onStartDiscoveryFailed(String t, int e) { call.reject("NSD " + e); }
+                @Override public void onStopDiscoveryFailed(String t, int e) {}
+                @Override public void onDiscoveryStarted(String t) { call.resolve(); }
+                @Override public void onDiscoveryStopped(String t) {}
+                @Override public void onServiceFound(NsdServiceInfo s) {
+                  synchronized (q) { q.add(s); }
+                  next();
+                }
+                @Override public void onServiceLost(NsdServiceInfo s) {
+                  String id = byName.remove(s.getServiceName());
+                  if (id != null) ev("lost", id);
+                }
+              };
+              try {
+                nsd().discoverServices(TYPE, NsdManager.PROTOCOL_DNS_SD, discL);
+              } catch (Exception e) {
+                call.reject(String.valueOf(e));
+              }
+            }
+
+            @PluginMethod public void stopDiscovery(PluginCall call) {
+              stopDisc();
+              call.resolve();
+            }
+
+            @PluginMethod public void join(PluginCall call) {
+              final String id = nz(call.getString("id"));
+              final String p = nz(call.getString("password", ""));
+              new Thread(() -> {
+                try {
+                  int k = id.lastIndexOf(':');
+                  Socket s = new Socket();
+                  s.connect(new InetSocketAddress(id.substring(0, k).trim(), Integer.parseInt(id.substring(k + 1).trim())), 5000);
+                  s.setSoTimeout(5000);
+                  OutputStream o = s.getOutputStream();
+                  o.write(("{\"p\":" + JSONObject.quote(p) + "}\n").getBytes(StandardCharsets.UTF_8));
+                  o.flush();
+                  BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+                  String l = r.readLine();
+                  if (!"OK".equals(l)) {
+                    s.close();
+                    ev("failed", "x");
+                    call.resolve();
+                    return;
+                  }
+                  s.setSoTimeout(0);
+                  Conn c = new Conn("host", s);
+                  conns.put("host", c);
+                  ev("connected", "host");
+                  read(c, r);
+                  call.resolve();
+                } catch (Exception e) {
+                  ev("failed", "x");
+                  call.resolve();
+                }
+              }).start();
+            }
+
+            @PluginMethod public void send(PluginCall call) {
+              byte[] b = nz(call.getString("data", "")).getBytes(StandardCharsets.UTF_8);
+              String id = call.getString("id");
+              if (id != null) {
+                Conn c = conns.get(id);
+                if (c != null) c.send(b);
+              } else {
+                for (Conn c : conns.values()) c.send(b);
+              }
+              call.resolve();
+            }
+
+            @PluginMethod public void stopAll(PluginCall call) {
+              stopAll0();
+              call.resolve();
+            }
+          }
+          EOF
+          cat > $D/MainActivity.java <<'EOF'
+          package com.juan.tanks;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            @Override public void onCreate(Bundle b) {
+              registerPlugin(NearbyPlugin.class);
+              super.onCreate(b);
+            }
+          }
+          EOF
+          cat > perms.txt <<'EOF'
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+          EOF
+          sed -i '/<application/e cat perms.txt' android/app/src/main/AndroidManifest.xml
+          sed -i 's/<activity/<activity android:screenOrientation="sensorLandscape"/' android/app/src/main/AndroidManifest.xml
+          npx cap sync android
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tanks-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
